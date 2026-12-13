@@ -9,6 +9,7 @@ the parameterized tenant predicate with a neutral cross-tenant 404.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -534,3 +535,109 @@ async def test_reads_require_corpus_view(migrated_db):
         response = await client.get("/api/documents", headers=_cookie(token))
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "forbidden"
+
+
+# --- S4/T5: bounded document listing -------------------------------------
+OUT_OF_RANGE_BOUNDS = (
+    "limit=0",
+    "limit=501",
+    "offset=-1",
+)
+
+MALFORMED_BOUNDS = (
+    "limit=abc",
+    "limit=1.5",
+    "offset=abc",
+)
+
+
+async def _seed_ordered_documents(db, *, count: int) -> list[str]:
+    """A dedicated tenant whose documents have distinct, known ``created_at``."""
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    async with db.session_factory() as session:
+        user = User(email="pager-a@example.com", password_hash="x")
+        tenant = Tenant(name="Pager A")
+        session.add_all([user, tenant])
+        await session.flush()
+        role = Role(
+            tenant_id=tenant.id,
+            name="admin",
+            capabilities=["documents.manage", "corpus.view", "chat.use"],
+        )
+        session.add(role)
+        await session.flush()
+        documents = [
+            Document(
+                tenant_id=tenant.id,
+                name=f"page-{index}.pdf",
+                status="indexed",
+                storage_key=f"{tenant.id}/page-{index}/page-{index}.pdf",
+                dispatch_ready=True,
+                created_at=base + timedelta(minutes=index),
+            )
+            for index in range(count)
+        ]
+        session.add_all(documents)
+        session.add(Membership(tenant_id=tenant.id, user_id=user.id, role_id=role.id))
+        await session.commit()
+        return {
+            "tenant": tenant.id,
+            "user": user.id,
+            "documents": [str(document.id) for document in documents],
+        }
+
+
+async def test_documents_list_without_params_is_unchanged(migrated_db):
+    ids = await _seed(migrated_db)
+    app, settings, _, _ = _make_app(migrated_db)
+    token = _token(settings, user_id=ids["admin"], tenant_id=ids["tenant_a"])
+    async with _client(app) as client:
+        response = await client.get("/api/documents", headers=_cookie(token))
+    assert response.status_code == 200
+    body = response.json()
+    assert list(body) == ["documents"]
+    assert {row["id"] for row in body["documents"]} == {str(ids["doc_a1"]), str(ids["doc_a2"])}
+    for row in body["documents"]:
+        assert set(row) == {"id", "name", "status", "failure_reason", "visibility"}
+    assert "storage_key" not in response.text and "tenant_id" not in response.text
+
+
+async def test_documents_list_default_bound_and_pagination(migrated_db):
+    seeded = await _seed_ordered_documents(migrated_db, count=101)
+    app, settings, _, _ = _make_app(migrated_db)
+    token = _token(settings, user_id=seeded["user"], tenant_id=seeded["tenant"])
+    async with _client(app) as client:
+        default = await client.get("/api/documents", headers=_cookie(token))
+        window = await client.get("/api/documents?limit=2&offset=1", headers=_cookie(token))
+        tail = await client.get("/api/documents?offset=100", headers=_cookie(token))
+        maximum = await client.get("/api/documents?limit=500", headers=_cookie(token))
+
+    expected = list(reversed(seeded["documents"]))  # newest first
+    assert default.status_code == 200
+    default_ids = [row["id"] for row in default.json()["documents"]]
+    assert len(default_ids) == 100  # the default bound applies
+    assert default_ids == expected[:100]
+    assert [row["id"] for row in window.json()["documents"]] == expected[1:3]
+    assert [row["id"] for row in tail.json()["documents"]] == expected[100:]
+    assert [row["id"] for row in maximum.json()["documents"]] == expected
+
+
+async def test_documents_list_rejects_invalid_bounds(migrated_db):
+    ids = await _seed(migrated_db)
+    app, settings, _, _ = _make_app(migrated_db)
+    token = _token(settings, user_id=ids["admin"], tenant_id=ids["tenant_a"])
+    async with _client(app) as client:
+        for query in OUT_OF_RANGE_BOUNDS:
+            response = await client.get(f"/api/documents?{query}", headers=_cookie(token))
+            assert response.status_code == 422, query
+            assert response.json()["error"]["code"] == "invalid_request", query
+        for query in MALFORMED_BOUNDS:
+            response = await client.get(f"/api/documents?{query}", headers=_cookie(token))
+            assert response.status_code == 400, query
+            assert response.json()["error"]["code"] == "invalid_request", query
+        still_there = await client.get("/api/documents", headers=_cookie(token))
+
+    assert {row["id"] for row in still_there.json()["documents"]} == {
+        str(ids["doc_a1"]),
+        str(ids["doc_a2"]),
+    }
