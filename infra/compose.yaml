@@ -2,9 +2,9 @@ name: raguard
 
 # Local development stack. Credentials come from .env (see .env.example);
 # required variables fail fast with a clear message when .env is missing.
-# The Caddy service is gated behind the "proxy" profile: it routes to app
-# services that do not exist until the application phase, so it is not part
-# of the default `docker compose up`.
+# The Caddy service is gated behind the "proxy" profile, and the API and web
+# services behind the "app" profile: a plain `docker compose up` starts only
+# the infrastructure (postgres, redis, minio, worker).
 services:
   postgres:
     image: pgvector/pgvector:0.8.6-pg17
