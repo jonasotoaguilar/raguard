@@ -8,7 +8,6 @@ surface wired without real PostgreSQL/Redis (faked checks).
 import json
 import logging
 from typing import Any
-from unittest.mock import MagicMock
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -26,8 +25,8 @@ def _settings(**overrides) -> Settings:
 
 
 def _fake_session_factory() -> Any:
-    """Offline stand-in: routers only keep it for request-time use."""
-    return MagicMock()
+    """Offline stand-in: routers only keep it, /metrics renders zero-count gauges."""
+    return _FakeSessionFactory([])
 
 
 class DenyAll:
@@ -320,3 +319,156 @@ async def test_metrics_memory_is_bounded_across_many_requests() -> None:
     assert len(series._counts) == len(HISTOGRAM_BUCKETS)
     assert series.count == 10_000
     assert registry.render().count("_bucket{") == len(HISTOGRAM_BUCKETS) + 1
+
+
+class _FakeResult:
+    """Minimal SQLAlchemy result: the grouped status counts are all we read."""
+
+    def __init__(self, rows: list[tuple[str, int]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple[str, int]]:
+        return self._rows
+
+
+class _FakeSession:
+    def __init__(self, rows: list[tuple[str, int]], error: Exception | None = None) -> None:
+        self._rows = rows
+        self._error = error
+
+    async def __aenter__(self) -> "_FakeSession":
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> bool:
+        return False
+
+    async def execute(self, statement: Any) -> _FakeResult:
+        if self._error is not None:
+            raise self._error
+        return _FakeResult(self._rows)
+
+
+class _FakeSessionFactory:
+    """Offline session factory: one grouped-count result per scrape."""
+
+    def __init__(self, rows: list[tuple[str, int]], error: Exception | None = None) -> None:
+        self._rows = rows
+        self._error = error
+
+    def __call__(self) -> _FakeSession:
+        return _FakeSession(self._rows, self._error)
+
+
+class _FakeRedis:
+    """Records the scrape command; Arq queues are sorted sets (ZCARD depth)."""
+
+    def __init__(self, depth: int) -> None:
+        self.depth = depth
+        self.commands: list[tuple[str, str]] = []
+
+    async def zcard(self, name: str) -> int:
+        self.commands.append(("zcard", name))
+        return self.depth
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _metrics_app(source: Any) -> FastAPI:
+    from raguard_api.observability import MetricsRegistry, create_observability_router
+
+    async def _ok() -> None:
+        return None
+
+    app = FastAPI()
+    app.include_router(
+        create_observability_router(
+            checks={"db": _ok, "redis": _ok},
+            ingestion=source,
+            registry=MetricsRegistry(),
+        )
+    )
+    return app
+
+
+async def test_metrics_expose_ingestion_gauges_from_database_and_queue() -> None:
+    """S6: /metrics carries the documented ingestion gauges, derived per scrape."""
+    from raguard_api.observability import DatabaseQueueIngestionSource
+
+    redis = _FakeRedis(depth=7)
+    source = DatabaseQueueIngestionSource(
+        session_factory=_FakeSessionFactory([("pending", 3), ("indexed", 5)]),
+        redis_url="redis://queue.internal:6379/0",
+        redis_client_factory=lambda url: redis,
+    )
+
+    async with _client(_metrics_app(source)) as client:
+        response = await client.get("/metrics")
+
+    assert response.status_code == 200
+    body = response.text
+    assert "# HELP raguard_documents_total" in body
+    assert "# TYPE raguard_documents_total gauge" in body
+    assert 'raguard_documents_total{status="pending"} 3' in body
+    assert 'raguard_documents_total{status="indexed"} 5' in body
+    # A status with no rows still renders, so backlog rules never lose their series.
+    assert 'raguard_documents_total{status="failed"} 0' in body
+    assert "# TYPE raguard_ingestion_queue_depth gauge" in body
+    assert "raguard_ingestion_queue_depth 7" in body
+    assert redis.commands == [("zcard", "arq:queue")]
+
+
+async def test_app_metrics_include_ingestion_gauges_when_metrics_are_enabled(
+    monkeypatch: Any,
+) -> None:
+    """S6: the composed app's /metrics wires the database+queue ingestion source."""
+    from raguard_api.main import create_app
+    from raguard_api.observability import get_default_registry
+
+    class StubSource:
+        async def document_counts(self) -> dict[str, int]:
+            return {"pending": 2, "indexed": 1, "failed": 0}
+
+        async def queue_depth(self) -> int:
+            return 4
+
+    get_default_registry().reset()
+    monkeypatch.setattr(
+        "raguard_api.main.DatabaseQueueIngestionSource", lambda **kwargs: StubSource()
+    )
+    app = create_app(settings=_settings(), session_factory=_fake_session_factory())
+    async with _client(app) as client:
+        response = await client.get("/metrics")
+
+    assert response.status_code == 200
+    assert 'raguard_documents_total{status="pending"} 2' in response.text
+    assert "raguard_ingestion_queue_depth 4" in response.text
+
+
+async def test_metrics_survive_a_failing_ingestion_source() -> None:
+    """A dependency failure drops only its own gauges; /metrics keeps serving."""
+    from raguard_api.observability import DatabaseQueueIngestionSource
+
+    class BrokenCounts:
+        async def document_counts(self) -> dict[str, int]:
+            raise RuntimeError("database down at pg.internal:5432")
+
+        async def queue_depth(self) -> int:
+            return 2
+
+    source = DatabaseQueueIngestionSource(
+        session_factory=_FakeSessionFactory([], error=RuntimeError("database down")),
+        redis_url="redis://127.0.0.1:6379/0",
+        redis_client_factory=lambda url: _FakeRedis(depth=2),
+    )
+
+    async with _client(_metrics_app(source)) as client:
+        response = await client.get("/metrics")
+    async with _client(_metrics_app(BrokenCounts())) as client:
+        stubbed = await client.get("/metrics")
+
+    for body in (response.text, stubbed.text):
+        assert "raguard_http_requests_total" in body
+        assert "raguard_documents_total" not in body
+        assert "raguard_ingestion_queue_depth 2" in body
+        assert "pg.internal" not in body

@@ -7,6 +7,12 @@ propagated request id. Auth headers, cookies, tokens, and bodies are never
 attached to records — the formatter below only renders an allowlisted field
 set, so there is no channel for secrets to leak through logs.
 
+``/metrics`` renders the in-process request registry plus, when the app composes
+the ingestion source (S6), the ingestion gauges scraped from PostgreSQL and the
+Arq queue on each scrape: ``raguard_documents_total{status="pending|indexed|
+failed"}`` and ``raguard_ingestion_queue_depth``. A failing scrape read drops
+only its own gauge group; the rest of the payload is always served.
+
 Uvicorn decision (deliberate, documented here so it is not "fixed" later):
 this module never touches the ``uvicorn``/``uvicorn.access`` loggers. Uvicorn
 keeps its own access log for process-level concerns; operators wanting a
@@ -23,13 +29,16 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
+from arq.constants import default_queue_name as ARQ_QUEUE_NAME
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from raguard_api.documents.contracts import DocumentStatus
 
 REQUEST_ID_HEADER = "X-Request-ID"
 MAX_REQUEST_ID_LENGTH = 128
@@ -45,6 +54,13 @@ HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10
 ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 OTHER_METHOD_LABEL = "OTHER"
+
+#: S6 ingestion gauges: one series per document status (the closed public
+#: vocabulary) plus the ingestion queue depth. Both are scraped, never
+#: accumulated in process, so a restart cannot report stale counts.
+INGESTION_STATUSES = tuple(status.value for status in DocumentStatus)
+DOCUMENTS_TOTAL_METRIC = "raguard_documents_total"
+INGESTION_QUEUE_DEPTH_METRIC = "raguard_ingestion_queue_depth"
 
 
 def normalize_method_label(method: str) -> str:
@@ -135,6 +151,95 @@ def configure_logging(*, json_format: bool = True) -> None:
 
 def _escape_label(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+class IngestionSource(Protocol):
+    """Scrape-time ingestion gauges (S6): document status counts, queue depth."""
+
+    async def document_counts(self) -> dict[str, int]: ...
+    async def queue_depth(self) -> int: ...
+
+
+def render_ingestion_gauges(
+    *, documents: Mapping[str, int] | None = None, queue_depth: int | None = None
+) -> str:
+    """Render the ingestion gauges; an unavailable half is omitted, never faked.
+
+    Every status in the closed vocabulary renders, including zero, so
+    backlog/stuck alert expressions always resolve a series instead of going
+    silently empty when the last pending document drains.
+    """
+    lines: list[str] = []
+    if documents is not None:
+        lines += [
+            f"# HELP {DOCUMENTS_TOTAL_METRIC} Documents per ingestion status.",
+            f"# TYPE {DOCUMENTS_TOTAL_METRIC} gauge",
+        ]
+        for status in INGESTION_STATUSES:
+            lines.append(
+                f'{DOCUMENTS_TOTAL_METRIC}{{status="{_escape_label(status)}"}}'
+                f" {int(documents.get(status, 0))}"
+            )
+    if queue_depth is not None:
+        lines += [
+            f"# HELP {INGESTION_QUEUE_DEPTH_METRIC} Jobs waiting in the ingestion queue.",
+            f"# TYPE {INGESTION_QUEUE_DEPTH_METRIC} gauge",
+            f"{INGESTION_QUEUE_DEPTH_METRIC} {int(queue_depth)}",
+        ]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+class DatabaseQueueIngestionSource:
+    """S6 ingestion gauges read from PostgreSQL and the Arq queue at scrape time.
+
+    One grouped count over ``documents`` plus ``ZCARD`` on the ingestion queue
+    (arq keeps queues as sorted sets, so the cardinality is the pending-job
+    depth). Clients are built per scrape through injectable factories — the
+    same convention as the readiness checks — so nothing is cached and tests
+    never touch the network.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: Any,
+        redis_url: str,
+        queue_name: str = ARQ_QUEUE_NAME,
+        redis_client_factory: Callable[[str], Any] | None = None,
+        timeout_seconds: float = READY_TIMEOUT_SECONDS,
+    ) -> None:
+        self._session_factory = session_factory
+        self._redis_url = redis_url
+        self._queue_name = queue_name
+        self._redis_client_factory = redis_client_factory or _create_redis_client
+        self._timeout_seconds = timeout_seconds
+
+    async def document_counts(self) -> dict[str, int]:
+        from sqlalchemy import func, select
+
+        from raguard_api.documents.models import Document
+
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(Document.status, func.count()).group_by(Document.status)
+                )
+            ).all()
+        counts = dict.fromkeys(INGESTION_STATUSES, 0)
+        for status, count in rows:
+            if status in counts:
+                counts[status] = int(count)
+        return counts
+
+    async def queue_depth(self) -> int:
+        client = self._redis_client_factory(self._redis_url)
+        try:
+            depth = await asyncio.wait_for(
+                client.zcard(self._queue_name), timeout=self._timeout_seconds
+            )
+        finally:
+            await _close_redis(client)
+        return int(depth)
 
 
 class _Histogram:
@@ -307,6 +412,24 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _create_redis_client(redis_url: str) -> Any:
+    """Build a Redis client for a one-shot scrape/readiness read (lazy import)."""
+    import redis.asyncio as redis_async
+
+    return redis_async.from_url(redis_url)
+
+
+async def _close_redis(client: Any) -> None:
+    """Close a per-read client; the close path must never fail the read."""
+    aclose = getattr(client, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:  # noqa: BLE001 - close path must not fail readiness or scrape
+        pass
+
+
 async def _default_db_check(session_factory: Any) -> None:
     from sqlalchemy import text
 
@@ -315,18 +438,11 @@ async def _default_db_check(session_factory: Any) -> None:
 
 
 async def _default_redis_check(redis_url: str) -> None:
-    import redis.asyncio as redis_async
-
-    client = redis_async.from_url(redis_url)
+    client = _create_redis_client(redis_url)
     try:
         await asyncio.wait_for(client.ping(), timeout=READY_TIMEOUT_SECONDS)
     finally:
-        aclose = getattr(client, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except Exception:  # noqa: BLE001 - close path must not fail readiness
-                pass
+        await _close_redis(client)
 
 
 CheckFn = Callable[[], Awaitable[None]]
@@ -338,12 +454,14 @@ def create_observability_router(
     redis_url: str = "",
     checks: dict[str, CheckFn] | None = None,
     registry: MetricsRegistry | None = None,
+    ingestion: IngestionSource | None = None,
 ) -> APIRouter:
     """Liveness, readiness, and Prometheus exposition (no rate limiting).
 
     ``checks`` overrides ``{"db": ..., "redis": ...}`` with test doubles; each
     check raises on failure. Responses never carry internal detail — labels
-    are ``ok``/``error`` only.
+    are ``ok``/``error`` only. ``ingestion`` enables the S6 scrape-time gauges;
+    without it the payload is the in-process registry alone.
     """
     active_registry = registry or get_default_registry()
     if checks is not None:
@@ -393,12 +511,30 @@ def create_observability_router(
 
     @router.get("/metrics")
     async def _metrics() -> Response:
+        body = active_registry.render()
+        if ingestion is not None:
+            body += await _render_ingestion(ingestion)
         return Response(
-            content=active_registry.render(),
+            content=body,
             media_type="text/plain; version=0.0.4",
         )
 
     return router
+
+
+async def _collect_optional[T](collect: Callable[[], Awaitable[T]], label: str) -> T | None:
+    """Run one scrape-time read; a failure drops only that gauge group."""
+    try:
+        return await collect()
+    except Exception:  # noqa: BLE001 - a grafana/alert gap must not break /metrics
+        logger.warning("ingestion gauge collection failed: %s", label)
+        return None
+
+
+async def _render_ingestion(source: IngestionSource) -> str:
+    documents = await _collect_optional(source.document_counts, "document status counts")
+    queue_depth = await _collect_optional(source.queue_depth, "ingestion queue depth")
+    return render_ingestion_gauges(documents=documents, queue_depth=queue_depth)
 
 
 async def _run_check(name: str, check: CheckFn) -> tuple[str, str]:

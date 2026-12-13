@@ -426,6 +426,25 @@ class SqlAlchemyDispatchStore:
             return None
         return _SqlAlchemyClaim(session, row)
 
+    async def list_indexed(self, *, tenant_id: uuid.UUID | None) -> Sequence[DocumentState]:
+        """Already-ingested documents for the reindex selection (``--all``).
+
+        Unlocked read ordered by creation time so a reindex run is
+        deterministic; ``tenant_id`` narrows the scope when supplied.
+        """
+        statement = select(Document).where(Document.status == DocumentStatus.indexed.value)
+        if tenant_id is not None:
+            statement = statement.where(Document.tenant_id == tenant_id)
+        async with self._session_factory() as session:
+            rows = (await session.execute(statement.order_by(Document.created_at))).scalars().all()
+            return [_to_state(row) for row in rows]
+
+    async def dispose(self) -> None:
+        """Release the engine's pooled connections (CLI runs own their process)."""
+        bind = self._session_factory.kw.get("bind")
+        if bind is not None:
+            await bind.dispose()
+
 
 def _to_state(row: Document) -> DocumentState:
     return DocumentState(
