@@ -33,6 +33,7 @@ from raguard_api.documents.storage import S3ObjectStore, create_s3_client
 from raguard_api.errors import RateLimitError, register_error_handlers
 from raguard_api.observability import (
     CheckFn,
+    DatabaseQueueIngestionSource,
     ObservabilityMiddleware,
     configure_logging,
     create_observability_router,
@@ -173,6 +174,12 @@ def create_app(
             session_factory=session_factory,
             redis_url=settings.job_queue_redis_url,
             checks=observability_checks,
+            # S6: ingestion gauges are scraped from PostgreSQL and the Arq
+            # queue on each /metrics request (never cached in process).
+            ingestion=DatabaseQueueIngestionSource(
+                session_factory=session_factory,
+                redis_url=settings.job_queue_redis_url,
+            ),
         )
     )
     app.include_router(create_auth_router(settings=settings, session_factory=session_factory))

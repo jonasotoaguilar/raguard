@@ -1,9 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, clearSession, setSession } from '../api/client'
 import {
+  createUser,
   listMemberships,
   listRoles,
   listUsers,
@@ -27,6 +34,7 @@ vi.mock('../api/org', async (importOriginal) => ({
   listMemberships: vi.fn(),
   updateRole: vi.fn(),
   updateMembership: vi.fn(),
+  createUser: vi.fn(),
 }))
 
 const usersMock = vi.mocked(listUsers)
@@ -34,6 +42,7 @@ const rolesMock = vi.mocked(listRoles)
 const membershipsMock = vi.mocked(listMemberships)
 const updateRoleMock = vi.mocked(updateRole)
 const updateMembershipMock = vi.mocked(updateMembership)
+const createUserMock = vi.mocked(createUser)
 
 function renderPage() {
   const client = new QueryClient({
@@ -117,7 +126,8 @@ describe('AdminPage tables', () => {
         screen.getByText('<script>alert(1)</script>@x.test'),
       ).toBeInTheDocument(),
     )
-    expect(screen.getByText('<b>admin</b>')).toBeInTheDocument()
+    // The role name renders in the roles table and again as a select option here.
+    expect(screen.getAllByText('<b>admin</b>').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('<i>x</i>')).toBeInTheDocument()
     expect(container.querySelector('script')).toBeNull()
     expect(container.querySelector('b')).toBeNull()
@@ -328,7 +338,12 @@ describe('AdminPage membership edits', () => {
     )
     const callsBefore = membershipsMock.mock.calls.length
     // Options come from GET /api/org/roles; no tenant IDs on display.
-    expect(screen.getByRole('option', { name: 'member' })).toBeInTheDocument()
+    const roleSelect = screen.getByLabelText(/role for a@example\.com/i)
+    expect(
+      within(roleSelect)
+        .getAllByRole('option')
+        .map((option) => option.textContent),
+    ).toEqual(['admin', 'member'])
     expect(document.body.textContent).not.toMatch(/r-1/)
     expect(document.body.textContent).not.toMatch(/tenant[-_ ]?id/i)
 
@@ -407,4 +422,126 @@ it('uses the stable org query keys', () => {
   expect(adminMembershipsQueryOptions().queryKey).toEqual([
     ...MEMBERSHIPS_QUERY_KEY,
   ])
+})
+
+describe('AdminPage create user', () => {
+  function seedCreate() {
+    usersMock.mockResolvedValue({ users: [] })
+    membershipsMock.mockResolvedValue({ memberships: [] })
+    rolesMock.mockResolvedValue({
+      roles: [{ id: 'r-1', name: 'member', capabilities: ['corpus.view'] }],
+    })
+  }
+
+  async function fillAndSubmit(user: ReturnType<typeof userEvent.setup>) {
+    await user.type(screen.getByLabelText(/new user email/i), 'new@example.com')
+    await user.type(
+      screen.getByLabelText(/new user password/i),
+      'brand-new-password-1',
+    )
+    await user.selectOptions(screen.getByLabelText(/new user role/i), 'r-1')
+    await user.click(screen.getByRole('button', { name: /create user/i }))
+  }
+
+  it('creates a user with the selected role and refreshes the list', async () => {
+    seedCreate()
+    createUserMock.mockResolvedValue({
+      id: 'u-2',
+      email: 'new@example.com',
+    })
+    const user = userEvent.setup()
+    renderPage()
+    await waitFor(() =>
+      expect(screen.getByLabelText(/new user role/i)).toBeInTheDocument(),
+    )
+    const callsBefore = usersMock.mock.calls.length
+
+    await fillAndSubmit(user)
+
+    await waitFor(() =>
+      expect(createUserMock).toHaveBeenCalledWith({
+        email: 'new@example.com',
+        password: 'brand-new-password-1',
+        role_id: 'r-1',
+      }),
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/created/i),
+    )
+    await waitFor(() =>
+      expect(usersMock.mock.calls.length).toBeGreaterThan(callsBefore),
+    )
+    expect(
+      (screen.getByLabelText(/new user password/i) as HTMLInputElement).value,
+    ).toBe('')
+  })
+
+  it('shows the 409 message inline and keeps the form usable', async () => {
+    seedCreate()
+    createUserMock.mockRejectedValue(
+      new ApiError({
+        status: 409,
+        code: 'conflict',
+        message: 'email already registered',
+      }),
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await waitFor(() =>
+      expect(screen.getByLabelText(/new user role/i)).toBeInTheDocument(),
+    )
+
+    await fillAndSubmit(user)
+
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /email already registered/i,
+      ),
+    )
+    expect(screen.queryByLabelText(/forbidden/i)).not.toBeInTheDocument()
+    expect(
+      (screen.getByLabelText(/new user email/i) as HTMLInputElement).value,
+    ).toBe('new@example.com')
+  })
+
+  it('explains a 404 role inline without disclosing tenant internals', async () => {
+    seedCreate()
+    createUserMock.mockRejectedValue(
+      new ApiError({
+        status: 404,
+        code: 'not_found',
+        message: 'Role not found',
+      }),
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await waitFor(() =>
+      expect(screen.getByLabelText(/new user role/i)).toBeInTheDocument(),
+    )
+
+    await fillAndSubmit(user)
+
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/role/i),
+    )
+    expect(screen.getByRole('alert')).not.toHaveTextContent(/not found/i)
+  })
+
+  it('maps a create 403 to ForbiddenState inline', async () => {
+    seedCreate()
+    createUserMock.mockRejectedValue(
+      new ApiError({ status: 403, code: 'forbidden', message: 'Nope' }),
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await waitFor(() =>
+      expect(screen.getByLabelText(/new user role/i)).toBeInTheDocument(),
+    )
+
+    await fillAndSubmit(user)
+
+    await waitFor(() =>
+      expect(screen.getByLabelText(/forbidden/i)).toBeInTheDocument(),
+    )
+  })
 })

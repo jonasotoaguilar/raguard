@@ -10,11 +10,15 @@ citation failures map to the generic 503 envelope — no partial answer, no
 fallback, no detail leak.
 
 F2 history is opt-in per request: without ``conversation_id`` the route stays
-stateless and performs zero writes. With ``conversation_id`` the conversation
+stateless apart from the S11 metered usage row (one ``chat_completion`` row per
+completed completion, zeros when the provider reported no usage) and performs
+no other write. With ``conversation_id`` the conversation
 must belong to the caller's tenant+user (neutral 404 otherwise) and the user
 turn plus the assistant turn (with its verified citations) are persisted while
 ``updated_at`` is touched. ``/api/conversations`` (same ``chat.use`` gate,
-same tenant+user scoping) creates, lists, reads, and deletes threads.
+same tenant+user scoping) creates, lists, reads, and deletes threads. The list
+and the messages of a thread are bounded by ``limit``/``offset`` (S4: default
+100, max 500) without changing their envelopes.
 """
 
 import asyncio
@@ -40,6 +44,7 @@ from raguard_api.chat.contracts import (
     ChatCompleter,
     ChatResponse,
     Citation,
+    CompletionUsage,
     ConversationCreateRequest,
     ConversationDetailResponse,
     ConversationListResponse,
@@ -53,6 +58,7 @@ from raguard_api.chat.providers.openai import CompletionError
 from raguard_api.config import Settings
 from raguard_api.documents.contracts import Embedder
 from raguard_api.documents.models import Document
+from raguard_api.documents.pagination import parse_list_bounds
 from raguard_api.documents.visibility import scope_visibility_clause
 from raguard_api.errors import (
     AuthorizationError,
@@ -60,6 +66,7 @@ from raguard_api.errors import (
     ServiceUnavailableError,
 )
 from raguard_api.retrieval.service import retrieve_chunks
+from raguard_api.usage import record_chat_completion
 
 logger = logging.getLogger(__name__)
 
@@ -254,11 +261,28 @@ def create_chat_router(
                     type(exc).__name__,
                 )
                 raise ServiceUnavailableError("Chat unavailable") from exc
+            # S11: exactly one metered row per completed completion, written on
+            # this request's own session so it commits with the work it did. A
+            # completer that returns plain text (the injected test boundary)
+            # reports no usage, so it is metered as zeros.
+            counted = getattr(completion, "usage", None) or CompletionUsage()
+            await record_chat_completion(
+                session,
+                tenant_id=scope.tenant_id,
+                model=counted.model,
+                prompt_tokens=counted.prompt_tokens,
+                completion_tokens=counted.completion_tokens,
+            )
             response = ChatResponse(answer=completion, citations=citations)
         if conversation is not None:
+            # One commit carries both turns and the metered row.
             await _persist_turn(
                 session, scope, conversation, query=payload.query, response=response
             )
+        elif chunks:
+            # Stateless chat: the metered row is the request's only write, and
+            # a completion ran exactly when there was evidence to complete with.
+            await session.commit()
         return response
 
     return router
@@ -310,7 +334,16 @@ def create_conversations_router(*, session_factory: async_sessionmaker[AsyncSess
     async def list_conversations(
         scope: Annotated[AuthorizationScope, Depends(require_capability(CHAT_USE))],
         session: Annotated[AsyncSession, Depends(_session)],
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> ConversationListResponse:
+        """The caller's own threads, newest first, bounded (S4).
+
+        ``limit``/``offset`` (default 100/0, max ``limit`` 500) only window the
+        page: the envelope, the row shape, and the ``updated_at``/``seq``
+        ordering are unchanged, so an unpaginated client keeps working.
+        """
+        page_limit, page_offset = parse_list_bounds(limit, offset)
         rows = (
             await session.execute(
                 select(Conversation)
@@ -319,6 +352,8 @@ def create_conversations_router(*, session_factory: async_sessionmaker[AsyncSess
                     Conversation.user_id == scope.user_id,
                 )
                 .order_by(Conversation.updated_at.desc(), Conversation.seq.desc())
+                .limit(page_limit)
+                .offset(page_offset)
             )
         ).scalars()
         return ConversationListResponse(
@@ -338,7 +373,16 @@ def create_conversations_router(*, session_factory: async_sessionmaker[AsyncSess
         conversation_id: uuid.UUID,
         scope: Annotated[AuthorizationScope, Depends(require_capability(CHAT_USE))],
         session: Annotated[AsyncSession, Depends(_session)],
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> ConversationDetailResponse:
+        """One owned conversation with its messages in chronological order (S4).
+
+        ``limit``/``offset`` (default 100/0, max ``limit`` 500) window the
+        ``position``-ordered messages; the conversation envelope and the
+        message shape are unchanged.
+        """
+        page_limit, page_offset = parse_list_bounds(limit, offset)
         conversation = await _owned_conversation(session, scope, conversation_id)
         rows = (
             await session.execute(
@@ -348,6 +392,8 @@ def create_conversations_router(*, session_factory: async_sessionmaker[AsyncSess
                     Message.conversation_id == conversation.id,
                 )
                 .order_by(Message.position.asc())
+                .limit(page_limit)
+                .offset(page_offset)
             )
         ).scalars()
         # Re-validate stored citations against the caller's CURRENT document

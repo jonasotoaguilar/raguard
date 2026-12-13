@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from raguard_api.chat.contracts import CompletionPrompt
+from raguard_api.chat.contracts import Completion, CompletionPrompt, CompletionUsage
 from raguard_api.chat.providers.openai import (
     CompletionError,
     backoff_delay_seconds,
@@ -92,7 +92,7 @@ class OllamaCompleter:
         self._client_factory = client_factory
         self._sleep = sleep_fn
 
-    def complete(self, prompt: CompletionPrompt) -> str:
+    def complete(self, prompt: CompletionPrompt) -> Completion:
         """Complete ``prompt`` with bounded output and bounded application retries."""
         client = self._client or self._client_factory(
             base_url=self._base_url, timeout_seconds=self._timeout_seconds
@@ -120,6 +120,17 @@ class OllamaCompleter:
                 attempts += 1
                 continue
             try:
-                return _parse_message_text(response.json())
+                payload = response.json()
+                # S11: prompt_eval_count/eval_count are the native prompt and
+                # generated token counts; a payload without them reports zeros
+                # so metering never fails the request it belongs to.
+                return Completion(
+                    _parse_message_text(payload),
+                    usage=CompletionUsage(
+                        model=self._model,
+                        prompt_tokens=payload.get("prompt_eval_count") or 0,
+                        completion_tokens=payload.get("eval_count") or 0,
+                    ),
+                )
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise CompletionError(_GENERIC_FAILURE) from None

@@ -2,9 +2,9 @@ name: raguard
 
 # Local development stack. Credentials come from .env (see .env.example);
 # required variables fail fast with a clear message when .env is missing.
-# The Caddy service is gated behind the "proxy" profile: it routes to app
-# services that do not exist until the application phase, so it is not part
-# of the default `docker compose up`.
+# The Caddy service is gated behind the "proxy" profile, and the API and web
+# services behind the "app" profile: a plain `docker compose up` starts only
+# the infrastructure (postgres, redis, minio, worker).
 services:
   postgres:
     image: pgvector/pgvector:0.8.6-pg17
@@ -166,6 +166,20 @@ services:
       minio-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # `arq --check` (arq 0.28 cli: `--check` -> worker.check_health) reads the
+    # worker's health-check sentinel key in Redis and exits 1 when it is absent
+    # or expired, 0 when the worker is alive. WorkerSettings pins
+    # `health_check_interval = 10`, so arq refreshes the sentinel roughly every
+    # 10 s with an 11 s TTL: a dead or wedged worker stops refreshing and this
+    # probe fails instead of trusting arq's 1-hour default sentinel. The check
+    # uses the service's own REDIS_URL (already required for the worker), so it
+    # adds no new mandatory variable for `docker compose config`.
+    healthcheck:
+      test: ["CMD", "arq", "--check", "raguard_worker.settings.WorkerSettings"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
     networks: [raguard]
 
   # FastAPI service (apps/api/Dockerfile, F6). Profile-gated (`app`), so the

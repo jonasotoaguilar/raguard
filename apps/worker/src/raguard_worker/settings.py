@@ -117,6 +117,11 @@ class WorkerSettings(BaseSettings):
     functions: ClassVar[list] = [ingest_document]
     on_startup: ClassVar[Any] = startup
     max_tries: ClassVar[int] = 10
+    # Health-check sentinel cadence: arq writes ``arq:queue:health-check`` with
+    # a TTL of ``(interval + 1)`` seconds, so this bound is what lets the compose
+    # ``arq --check`` healthcheck notice a stalled/dead worker instead of arq's
+    # 1-hour default (see infra/compose.yaml).
+    health_check_interval: ClassVar[int] = 10
     cron_jobs: ClassVar[list] = [cron(sweep_stale_unready, minute=set(range(60)))]
     redis_settings: ClassVar[RedisSettings] = RedisSettings.from_dsn(
         os.environ.get("REDIS_URL", _DEFAULT_REDIS_URL)

@@ -5,6 +5,8 @@
 #   raguard_http_request_duration_seconds_bucket{method,path_template,le}
 #   raguard_ready (gauge 1/0, set by each /ready check)
 #   raguard_http_rate_limited_total (counter of 429 rejections)
+#   raguard_documents_total{status} (gauge: pending/indexed/failed documents, scraped from PostgreSQL)
+#   raguard_ingestion_queue_depth (gauge: jobs waiting in the Arq ingestion queue)
 # Validate: .venv/bin/python -c "import yaml; yaml.safe_load(open('infra/alerts.yml')); print('OK')"
 groups:
   - name: raguard-api
@@ -77,3 +79,38 @@ groups:
             `RATE_LIMIT_REQUESTS`/`RATE_LIMIT_WINDOW_SECONDS`) or abusive
             (tighten bounds, inspect per-tenant buckets), and confirm
             `TRUST_PROXY_HEADERS` matches the deployment topology.
+
+      # Ingestion alerting (S6): both rules read the scrape-time gauges from
+      # apps/api/src/raguard_api/observability.py. The 10-document backlog and
+      # the 15-minute stuck threshold are the documented operating bounds: the
+      # worker's own `PENDING_AGE_SECONDS` (default 900 s) is the age cutoff
+      # its sweep cron alerts on, so anything pending for 15 minutes has
+      # already missed one alert cycle.
+      - alert: IngestionPendingBacklog
+        expr: sum(raguard_documents_total{status="pending"}) > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "raguard ingestion backlog above 10 pending documents"
+          description: >-
+            More than 10 documents have stayed `pending` for 10 minutes, so
+            uploads are queuing faster than the worker drains them. Check the
+            `worker` service health (`docker compose ps`, `arq --check`), the
+            `raguard_ingestion_queue_depth` gauge, and provider latency; follow
+            docs/runbooks/ingest-backlog-triage.md.
+
+      - alert: IngestionStuckPending
+        expr: sum(raguard_documents_total{status="pending"}) > 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "documents stuck in pending beyond the 15 minute threshold"
+          description: >-
+            At least one document has been `pending` for 15 minutes, the
+            threshold the worker applies (`PENDING_AGE_SECONDS`, default
+            900 s, used by its pending-age alert). Ingestion is stalled or the
+            worker is not consuming: check for a restart loop or a dead
+            `worker` container, inspect job failure alerts in the worker logs,
+            and follow docs/runbooks/ingest-backlog-triage.md.

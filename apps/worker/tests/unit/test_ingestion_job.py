@@ -361,3 +361,21 @@ async def test_success_logs_indexed_info_with_correlation(claim, env, recording_
     assert str(claim.state.document_id) in recording_logger.infos[0]
     assert "chunks=2" in recording_logger.infos[0]
     assert recording_logger.errors == []
+
+
+async def test_normal_ingest_path_indexes_a_ready_document_in_one_commit(
+    claim, env, recording_logger
+) -> None:
+    """PRESERVE: the plain ready-document ingest path is unchanged (S5/T6)."""
+    env["object_store"].put(claim.state.storage_key, b"# notes\nbody line")
+    env["logger"] = recording_logger
+
+    assert await ingest_document(env, str(claim.state.document_id)) is None
+
+    assert claim.failed_calls == []
+    assert len(claim.indexed_calls) == 1
+    assert [chunk.content for chunk in claim.indexed_calls[0]] == ["# notes", "body line"]
+    assert claim.closed
+    assert len(recording_logger.infos) == 1
+    assert "document indexed" in recording_logger.infos[0]
+    assert recording_logger.errors == []

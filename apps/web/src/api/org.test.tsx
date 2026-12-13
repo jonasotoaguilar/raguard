@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  createUser,
   listMemberships,
   listRoles,
   listUsers,
@@ -186,7 +187,6 @@ describe('updateRole', () => {
 
 describe('updateMembership', () => {
   const updated = { id: 'm-1', role_id: 'r-1' }
-
   it('PATCHes /api/org/memberships/{id} with role_id and mirrors the membership', async () => {
     const fetchMock = stubFetch(200, updated)
 
@@ -216,6 +216,57 @@ describe('updateMembership', () => {
     await expect(updateMembership('missing', 'r-1')).rejects.toMatchObject({
       status: 404,
       code: 'not_found',
+    })
+  })
+})
+
+describe('createUser', () => {
+  const payload = {
+    email: 'new@example.com',
+    password: 'brand-new-password-1',
+    role_id: 'r-1',
+  }
+
+  it('POSTs /api/org/users and mirrors the created user', async () => {
+    const created = { id: 'u-2', email: 'new@example.com' }
+    const fetchMock = stubFetch(201, created)
+
+    const result = await createUser(payload)
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/org/users',
+      expect.objectContaining({ method: 'POST', credentials: 'include' }),
+    )
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(payload)
+    expect(result).toEqual(created)
+  })
+
+  it('propagates the 409 conflict message verbatim', async () => {
+    stubFetch(409, {
+      error: { code: 'conflict', message: 'email already registered' },
+    })
+    await expect(createUser(payload)).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: 'email already registered',
+    })
+  })
+
+  it('propagates a 404 for a role outside the tenant', async () => {
+    stubFetch(404, { error: { code: 'not_found', message: 'Role not found' } })
+    await expect(createUser(payload)).rejects.toMatchObject({
+      status: 404,
+      code: 'not_found',
+    })
+  })
+
+  it('propagates a 403 without users.manage', async () => {
+    stubFetch(403, {
+      error: { code: 'forbidden', message: 'Insufficient permissions' },
+    })
+    await expect(createUser(payload)).rejects.toMatchObject({
+      status: 403,
+      code: 'forbidden',
     })
   })
 })

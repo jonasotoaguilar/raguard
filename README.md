@@ -4,7 +4,7 @@ Multi-tenant conversational RAG over internal documents: ask questions in natura
 
 ## Status
 
-> **MVP retrieval, chat, offline precision evaluation, and web UI delivered on `main`.** `mvp-authz-foundation`, `mvp-document-ingestion`, `mvp-retrieval-rrf`, `mvp-chat-citations`, and `mvp-evaluation-harness` are complete: the change is archived under `openspec/changes/archive/2026-10-11-mvp-evaluation-harness/` and the spec is promoted to `openspec/specs/evaluation/spec.md` (PRs #32/#38/#39/#41/#42/#43/#45/#46 MERGED; work-unit `dcca1ae`). Delivered on `main`: tenant identity with JWT/RBAC and `raguard-bootstrap` first-tenant flow, authorized PDF/Markdown upload with tenant-scoped list/detail, Redis/Arq ingestion pipeline (parsing, chunking, provider-neutral embeddings, atomic indexing/failure handling, bounded retries, cleanup), permission-filtered hybrid retrieval (`POST /api/search` — FTS `simple` + `halfvec(1024)` cosine via pgvector HNSW, RRF `k=60` fused at the application layer, tenant predicate before ranking), bounded request-scoped chat (`POST /api/chat` — static grounded prompt with untrusted-source delimiters, selectable OpenAI/Ollama completer with bounded timeout/retries/tokens, neutral `{answer: null, citations: []}` on empty/no-match, `[n]` citation verification against the exact authorized retrieved set, 503 envelope on provider or citation failure, zero provider calls on neutral paths), offline precision evaluation harness (`uv run raguard-eval` over `eval/datasets/mvp-v1`, CI-gated), and the web UI (`apps/web` — chat with citations and source preview, documents library/detail/upload, admin organization views; PRs #47–#61 and #64 MERGED). Document deletion is delivered (`DELETE /api/documents/{id}` + web Delete with confirm) along with per-document grants (`documents.visibility` tenant/restricted + `document_grants` to users/roles, migration `0005`, enforced in retrieval SQL before ranking and on every document surface).
+> **MVP retrieval, chat, offline precision evaluation, and web UI delivered on `main`.** `mvp-authz-foundation`, `mvp-document-ingestion`, `mvp-retrieval-rrf`, `mvp-chat-citations`, and `mvp-evaluation-harness` are complete: the change is archived under `openspec/changes/archive/2026-10-11-mvp-evaluation-harness/` and the spec is promoted to `openspec/specs/evaluation/spec.md` (PRs #32/#38/#39/#41/#42/#43/#45/#46 MERGED; work-unit `dcca1ae`). Delivered on `main`: tenant identity with JWT/RBAC and `raguard-bootstrap` first-tenant flow, authorized PDF/Markdown upload with tenant-scoped list/detail, Redis/Arq ingestion pipeline (parsing, chunking, provider-neutral embeddings, atomic indexing/failure handling, bounded retries, cleanup), permission-filtered hybrid retrieval (`POST /api/search` — FTS `simple` + `halfvec(1024)` cosine via pgvector HNSW, RRF `k=60` fused at the application layer, tenant predicate before ranking), bounded request-scoped chat (`POST /api/chat` — static grounded prompt with untrusted-source delimiters, selectable OpenAI/Ollama completer with bounded timeout/retries/tokens, neutral `{answer: null, citations: []}` on empty/no-match, `[n]` citation verification against the exact authorized retrieved set, 503 envelope on provider or citation failure, zero provider calls on neutral paths), offline precision evaluation harness (`uv run raguard-eval` over `eval/datasets/mvp-v1`, CI-gated), and the web UI (`apps/web` — chat with citations and source preview, documents library/detail/upload, admin organization views; PRs #47–#61 and #64 MERGED). Document deletion is delivered (`DELETE /api/documents/{id}` + web Delete with confirm) along with per-document grants (`documents.visibility` tenant/restricted + `document_grants` to users/roles, migration `0005`, enforced in retrieval SQL before ranking and on every document surface). Chat history is delivered too (`conversations`/`messages`, migration `0004`, tenant+user-scoped `POST/GET/DELETE /api/conversations`; retention via `CHAT_RETENTION_DAYS`, default `0` = keep indefinitely, purged out-of-band by `raguard-purge-chat`), and observability is live (`GET /health`, `/ready`, `/metrics`, Prometheus alerts behind the `observability` profile; RLS stays an opt-in backstop from migration `0006`).
 
 ## What Is This?
 
@@ -23,8 +23,10 @@ It is designed to run with standard, replaceable components (PostgreSQL, Redis, 
 
 | Capability | What it means | Status |
 |---|---|---|
-| Organizations, users, roles | Tenants with org-scoped membership and role-based access | Implemented |
+| Organizations, users, roles | Tenants with org-scoped membership and role-based access | Implemented — `POST /api/auth/login` + `POST /api/auth/refresh` + `POST /api/auth/logout` (15-minute token, revocation checked on every authenticated request), admin-invited provisioning `POST /api/org/users` (`users.manage`), roles/capabilities, per-tenant token accounting `GET /api/org/usage` |
 | Document upload | Authorized PDF and Markdown ingestion per organization | Implemented |
+| Document lifecycle | Delete a document (row + chunks + object) and restrict documents to specific users/roles | Implemented — `DELETE /api/documents/{id}`, `documents.visibility` + `document_grants` (migration `0005`), `apps/api/src/raguard_api/documents/` |
+| Chat history | Tenant+user-scoped conversations with stored citations and opt-in retention | Implemented — `POST/GET/DELETE /api/conversations` (migration `0004`), `CHAT_RETENTION_DAYS` + `raguard-purge-chat` |
 | Ingestion pipeline | Redis/Arq dispatch, parsing, chunking, embeddings, atomic indexing, retries, cleanup | Implemented |
 | Hybrid retrieval | Embeddings + PostgreSQL FTS/vector search, RRF fusion (`k=60`, candidates 50, deterministic tie-break) | Implemented — `POST /api/search`, `apps/api/src/raguard_api/retrieval/` |
 | Permission-filtered retrieval | Chunks a user cannot access never reach generation (tenant predicate before ranking, `AuthorizationScope`) | Implemented — shared `retrieve_chunks` for search and chat |
@@ -48,14 +50,15 @@ raguard/
 ├── docs/
 │   ├── adr/                 # ADR-0001..0006: architecture decision records
 │   ├── CODEBASE-GUIDE.md    # Navigational index — start-here paths, ownership, flows, tests
+│   ├── runbooks/            # Operational runbooks — backup/restore, secrets & JWT rotation, migration rollback, incident response, embedding reindex, ingestion backlog, cost & quota
 │   └── codebase/
 │       └── mental-model.md  # Detailed mental model for the monorepo (keeps the guide concise)
-├── infra/          # Docker Compose local stack (worker service + Caddy proxy profile) + Caddyfile
+├── infra/          # Docker Compose local stack — default (postgres/redis/minio/worker) + `app`, `observability`, `local-ai` and `proxy` profiles; Caddyfile, Prometheus scrape config and alert rules
 ├── openspec/
 │   ├── specs/      # Canonical specs: tenant-identity, jwt-authentication, authorization-rbac, documents, retrieval, chat, evaluation
 │   └── changes/archive/  # SDD archive: mvp-authz-foundation, mvp-document-ingestion, mvp-retrieval-rrf, mvp-chat-citations, mvp-evaluation-harness
 ├── PRD.md          # Product intent, scope, invariants, success criteria
-├── ARCHITECTURE.md # System design (current status reflects mvp-chat-citations)
+├── ARCHITECTURE.md # System design (reconciled with the delivered web UI, document lifecycle, chat history and evaluation gate)
 └── DESIGN.md       # UI design direction (draft)
 ```
 
@@ -65,7 +68,7 @@ raguard/
 
 | Tool | Why |
 |---|---|
-| Docker + Docker Compose | PostgreSQL, Redis, MinIO (and later Caddy) run as containers |
+| Docker + Docker Compose | PostgreSQL, Redis, MinIO and the ingestion worker (plus Caddy/API/web behind the `app` profile) run as containers |
 | Node.js ≥ 22.12 + `pnpm` 11 | Web app and frontend tooling (`engines`/`packageManager` fields) |
 | Python 3.13 + `uv` | API and worker services (`.python-version`, `requires-python`) |
 | An OpenAI API key — only for the OpenAI provider path | Model calls when `EMBEDDING_PROVIDER`/`CHAT_PROVIDER` select `openai`; the opt-in `local-ai` Ollama profile needs no key |
@@ -100,7 +103,7 @@ docker compose -f infra/compose.yaml config
 docker compose -f infra/compose.yaml up -d
 ```
 
-The Caddy reverse proxy is gated behind the `proxy` profile (`docker compose --profile proxy up`); it routes `/api/*` to `api:8000` and everything else to `web:5173`. Neither backend runs in the default stack (compose wires infrastructure plus the worker; the API runs on the host via `uv`), so the proxy profile becomes useful once those services run alongside it.
+The Caddy reverse proxy is gated behind the `proxy` profile (`docker compose --profile proxy up`); it routes `/api/*` to `api:8000` and everything else to `web:5173`. Neither backend runs in the default stack (compose wires infrastructure plus the worker); use the `app` profile below to run `api`/`web` behind Caddy, or run the API on the host via `uv`.
 
 ### Full Application Stack (`app` profile)
 
@@ -143,7 +146,7 @@ Select the local path with `EMBEDDING_PROVIDER=ollama` and/or `CHAT_PROVIDER=oll
 
 ### Application Services
 
-- **`apps/api`** — FastAPI service (`apps/api/src/raguard_api`, `apps/api/alembic`, `apps/api/raguard-bootstrap`): JWT authentication (`auth/jwt.py`, `auth/router.py` — `POST /api/auth/login`), org-scoped RBAC via the single fresh `AuthorizationResolver`/`AuthorizationScope` (`authorization/`), authorized document upload with tenant-scoped list/detail and tenant-prefixed object keys plus per-document grants (`documents/` — `visibility` tenant/restricted, `document_grants` to users/roles, `PATCH /api/documents/{id}/visibility`, `GET/POST /api/documents/{id}/grants`, `DELETE /api/documents/{id}/grants/{grant_id}`), hybrid retrieval (`retrieval/` — `POST /api/search`, shared `retrieve_chunks`, `fusion.py` RRF `k=60`, `queries.py` FTS `simple` + `halfvec(1024)` cosine with `hnsw.ef_search` plus the visibility grant clause in SQL before ranking, bounded `top_k`/query validation), and bounded chat (`chat/` — `POST /api/chat`, static `SYSTEM_PROMPT` + `UNTRUSTED_SOURCES_START/END` delimiters, `providers/` selectable OpenAI/Ollama completer with bounded timeout/retries/`CHAT_MAX_OUTPUT_TOKENS`, neutral `{answer: null, citations: []}` on empty/no-match, `citations.py` `[n]` verification, safe 503 envelope, optional tenant+user-scoped history via `models.py` + `POST/GET/DELETE /api/conversations`: `conversations`/`messages` tables from migration `0004`, stateless when no `conversation_id` is sent). Alembic migrations under `apps/api/alembic`; `apps/api/raguard-bootstrap` seeds the first tenant.
+- **`apps/api`** — FastAPI service (`apps/api/src/raguard_api`, `apps/api/alembic`, `apps/api/raguard-bootstrap`): JWT authentication (`auth/jwt.py`, `auth/router.py` — `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`, with the revocation check in the shared identity dependency), org-scoped RBAC via the single fresh `AuthorizationResolver`/`AuthorizationScope` (`authorization/`, `org/` — `POST /api/org/users` admin-invited provisioning, `GET /api/org/usage` per-tenant token accounting), authorized document upload with tenant-scoped list/detail and tenant-prefixed object keys plus per-document grants (`documents/` — `visibility` tenant/restricted, `document_grants` to users/roles, `PATCH /api/documents/{id}/visibility`, `GET/POST /api/documents/{id}/grants`, `DELETE /api/documents/{id}/grants/{grant_id}`), hybrid retrieval (`retrieval/` — `POST /api/search`, shared `retrieve_chunks`, `fusion.py` RRF `k=60`, `queries.py` FTS `simple` + `halfvec(1024)` cosine with `hnsw.ef_search` plus the visibility grant clause in SQL before ranking, bounded `top_k`/query validation), and bounded chat (`chat/` — `POST /api/chat`, static `SYSTEM_PROMPT` + `UNTRUSTED_SOURCES_START/END` delimiters, `providers/` selectable OpenAI/Ollama completer with bounded timeout/retries/`CHAT_MAX_OUTPUT_TOKENS`, neutral `{answer: null, citations: []}` on empty/no-match, `citations.py` `[n]` verification, safe 503 envelope, optional tenant+user-scoped history via `models.py` + `POST/GET/DELETE /api/conversations`: `conversations`/`messages` tables from migration `0004`, stateless when no `conversation_id` is sent). Alembic migrations under `apps/api/alembic`; `apps/api/raguard-bootstrap` seeds the first tenant.
 - **`apps/worker`** — Redis + Arq ingestion worker: parsing, chunking, provider-neutral embeddings, atomic indexing/failure handling, bounded retries, and cleanup (source under `apps/worker/src/raguard_worker` — `parsers.py`, `chunking.py`, `embeddings.py`, `jobs.py`, `cleanup.py`); run via the compose `worker` service.
 - **`apps/web`** — React + Vite frontend (TanStack Router/Query, Vitest, Playwright): chat with citations and source preview, documents library/detail/upload (detail includes visibility + grant management), admin organization views, login shell.
 
@@ -173,11 +176,24 @@ Structured JSON access logs plus liveness/readiness and Prometheus metrics — n
   ```
 
 - **Backup/restore:** `scripts/backup-postgres.sh` (`pg_dump --format=custom`, timestamped dest, env credentials, non-empty check) and `scripts/restore-postgres.sh` (requires `CONFIRM_RESTORE=yes`, overwrites the target). Both take `--help`. Full procedure, post-restore verification, and the migration-`0003` reindex note live in `docs/runbooks/backup-restore.md`.
+- **Runbooks:** `docs/runbooks/` — `backup-restore.md`, `secrets-and-jwt-rotation.md`, `migration-rollback.md`, `incident-response.md`, `reindex-embeddings.md`, `ingest-backlog-triage.md`, `cost-and-quota.md`.
 - **Load test (PRD KPI p95 < 10 s):** `scripts/loadtest.py` (httpx only, no new deps) fires N concurrent `POST /api/chat` (or `--endpoint search`) requests and reports p50/p95/p99, throughput, and error rate; exit `2` when p95 exceeds `--threshold` (default 10 s). Example: `RAGUARD_BASE_URL=http://localhost:8000 RAGUARD_TOKEN=<jwt> .venv/bin/python scripts/loadtest.py --requests 50 --concurrency 5`. Without a token, requests 401 and count as errors.
 
 ### Rate Limiting
 
 Every `/api/*` route is guarded per tenant+user (or client IP without a verified identity): `RATE_LIMIT_REQUESTS` requests per `RATE_LIMIT_WINDOW_SECONDS` seconds (defaults 60/60, `RATE_LIMIT_ENABLED=true` to bypass explicitly). Identity comes from the verified session JWT (cookie or `Authorization: Bearer`); otherwise the direct peer IP is used — `X-Forwarded-For` is honored only when `TRUST_PROXY_HEADERS=true` (default false, so untrusted headers never widen or poison buckets; with exactly one trusted proxy the RIGHTMOST hop is used, since the proxy appends the observed peer last and left hops are client-spoofable). Over the limit, the API returns the safe `429 {error: {code: "rate_limited"}}` envelope with a `Retry-After` header and no internal detail; `/health`, `/metrics`, and non-`/api/` paths are never limited. State lives in Redis sorted sets (`RATELIMIT_REDIS_URL`, defaulting to the job-queue Redis) as a true sliding window over the current plus previous bucket (`ratelimit:{tenant}:{subject}:{bucket}`); if Redis is unreachable the limiter degrades to an in-process per-worker counter enforcing the same bound (never unlimited) and logs one warning per window. See `apps/api/src/raguard_api/ratelimit.py` and `RateLimitMiddleware` in `apps/api/src/raguard_api/main.py`; unit contract in `apps/api/tests/unit/test_ratelimit.py`, Redis-backed integration in `apps/api/tests/integration/test_ratelimit_redis.py` (skipped without the local stack, run in CI).
+
+### Sessions, Refresh & Login Lockout
+
+A login mints a 15-minute access token (`JWT_EXPIRY_MINUTES`, default `15`) delivered only as an HttpOnly session cookie — the API reads sessions from that cookie only (a `Bearer` header feeds rate-limit bucketing, never authentication). The session lifecycle is explicit:
+
+- `POST /api/auth/refresh` re-issues a token for a still-valid, non-revoked session; no body is needed (the cookie is the credential) and the old token stays valid until its own expiry.
+- `POST /api/auth/logout` revokes the presented token: its `jti` is recorded for exactly that token's remaining lifetime, and the shared identity dependency checks the revocation list on **every** authenticated request — a revoked token is a `401` on all routes immediately, with no per-route wiring to forget.
+- Both endpoints reject foreign Origins like login and reuse the same error envelope and `X-Request-ID` conventions.
+
+Repeated failed logins for a single account are locked **independently of the per-IP rate-limit bucket**: five failures within fifteen minutes answer the existing `429 {error: {code: "rate_limited"}}` envelope with `Retry-After`, decided before any user lookup runs so the lock can never become an account-existence oracle. Existing and unknown addresses are counted alike, and a successful login clears the counter.
+
+Both stores are Redis-backed — `auth:revoked:<jti>` (`SET … EX`/`EXISTS`) and `auth:login_failures:<sha256(account)>` (`INCR`/`EXPIRE`/`TTL`/`DEL`, the digest keeping an email address out of Redis) — using `RATELIMIT_REDIS_URL` when set and the job-queue Redis otherwise; the TTL is what bounds a revocation to the token's own lifetime and the lockout to its window. When Redis is unreachable (or no client is configured) each check degrades fail-soft to an in-process bound instead of becoming unlimited, with one warning log per minute: a logout stays effective in the worker that served it and the failure count keeps counting, but a sibling worker can still accept a token revoked elsewhere until it expires. Redis is what makes revocation cluster-wide. See `apps/api/src/raguard_api/auth/session_state.py` and `auth/dependencies.py`.
 
 ### Chat History Retention
 
@@ -228,6 +244,8 @@ The `raguard_app` role holds no grants on `users`/`tenants` and no router sets `
 >
 > **API E2E stays opt-in:** `apps/api/tests/e2e/` (`uv run pytest -m e2e`) requires a real `OPENAI_API_KEY` and makes live provider calls, so it is credential-gated and intentionally NOT in CI — run it manually when you need the provider smoke.
 
+**Offline precision gate.** CI (`.github/workflows/ci.yml`, python job) runs `uv run raguard-eval --dataset eval/datasets/mvp-v1 --config eval/config.json --output eval/reports/latest.json --fail-under-precision 0.70`, so a retrieval precision regression fails the merge gate instead of printing a number (exit `2` on a threshold failure, the report is uploaded as the `eval-report` artifact). The shipped dataset has 20 cases: the gate is a floor for the PRD ≥ 70% top-10 precision target, not broad coverage. Run it locally with the same command; without `--fail-under-precision` the CLI only reports.
+
 ### Dependency Maintenance (`minimumReleaseAge`)
 
 There is no automated dependency updater configured in this repository: dependency updates are opened manually.
@@ -245,10 +263,11 @@ Lefthook is installed and active (`lefthook.yml`):
 
 | Document | Purpose | Status |
 |---|---|---|
-| [PRD.md](./PRD.md) | Product intent, scope, invariants, success criteria | Ready — evaluation harness and web UI delivered |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | System/API design | Ready — reflects `mvp-chat-citations`; target architecture preserved, open decisions retained |
+| [PRD.md](./PRD.md) | Product intent, scope, invariants, success criteria | Ready — evaluation harness, web UI, document lifecycle/grants and chat history delivered |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | System/API design | Ready — reconciled with the delivered code (web UI, document lifecycle + grants, chat history, compose `app`/`observability` profiles); target architecture preserved |
 | [DESIGN.md](./DESIGN.md) | UI/UX design direction | Draft — target design, pending implementation |
 | [docs/CODEBASE-GUIDE.md](./docs/CODEBASE-GUIDE.md) | Navigational index — start-here, ownership, flows, tests | Ready |
+| [docs/runbooks/](./docs/runbooks/) | Operational runbooks — backup/restore, secrets & JWT rotation, migration rollback, incident response, embedding reindex, ingestion backlog triage, cost & quota | Ready |
 | [docs/codebase/mental-model.md](./docs/codebase/mental-model.md) | Detailed mental model for the monorepo | Ready |
 | [docs/adr/](./docs/adr/) | Architecture decision records (0001–0006) | Ready |
 | [openspec/specs/](./openspec/specs/) | Canonical specs — `tenant-identity`, `jwt-authentication`, `authorization-rbac`, `documents`, `retrieval`, `chat`, `evaluation` | Ready |

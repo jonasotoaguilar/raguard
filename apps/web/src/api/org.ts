@@ -35,6 +35,13 @@ export interface UpdatedMembership {
   role_id: string
 }
 
+/** POST /api/org/users payload; the API validates email, password and role. */
+export interface CreateUserInput {
+  email: string
+  password: string
+  role_id: string
+}
+
 export const ORG_API_PATH = '/api/org'
 
 export const USERS_QUERY_KEY = ['users'] as const
@@ -95,4 +102,16 @@ export function updateMembership(
       signal: init.signal,
     },
   )
+}
+
+/** POST /api/org/users: provision a tenant user; mirrors the created `{id, email}`. */
+export function createUser(
+  input: CreateUserInput,
+  init: { signal?: AbortSignal } = {},
+): Promise<OrgUser> {
+  return apiFetch<OrgUser>(`${ORG_API_PATH}/users`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    signal: init.signal,
+  })
 }

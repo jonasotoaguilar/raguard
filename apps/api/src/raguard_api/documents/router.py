@@ -10,8 +10,9 @@ row) with bounded jittered retries; exhaustion alerts and keeps the stale
 unready row as the sweep-owned marker, so no path leaves an orphan. Reads
 require ``corpus.view`` and compose the parameterized tenant predicate;
 cross-tenant targets are neutral 404s. Deletion requires ``documents.manage``
-and removes the row, its chunks, and the object (best-effort) under the same
-neutral 404; repeat deletes stay 404.
+and removes the row, its chunks, the stored chat citations that reference it
+(S3), and the object (best-effort) under the same neutral 404; repeat deletes
+stay 404. Listing is bounded by ``limit``/``offset`` (S4).
 """
 
 import asyncio
@@ -27,15 +28,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from raguard_api.audit import AuditAction, record_audit_event
 from raguard_api.authorization.capabilities import CORPUS_VIEW, DOCUMENTS_MANAGE
 from raguard_api.authorization.resolver import (
     AuthorizationResolver,
     create_scope_dependency,
 )
 from raguard_api.authorization.scope import AuthorizationScope
+from raguard_api.chat.purge import purge_document_citations
 from raguard_api.config import Settings
 from raguard_api.documents.contracts import DocumentStatus
 from raguard_api.documents.models import Chunk, Document, DocumentGrant
+from raguard_api.documents.pagination import parse_list_bounds
 from raguard_api.documents.queue import _job_id
 from raguard_api.documents.storage import document_object_key
 from raguard_api.documents.visibility import (
@@ -286,7 +290,18 @@ def create_documents_router(
     async def list_documents(
         scope: Annotated[AuthorizationScope, Depends(require_capability(CORPUS_VIEW))],
         session: Annotated[AsyncSession, Depends(_session)],
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> dict:
+        """The caller's visible documents, newest first, bounded (S4).
+
+        ``limit``/``offset`` (default 100/0, max ``limit`` 500) only window the
+        page: the envelope, the per-row shape, and the newest-first ordering
+        are unchanged, so an unpaginated client keeps working. ``created_at``
+        alone can tie, so the id descends as the tiebreak and consecutive pages
+        never repeat or skip a row.
+        """
+        page_limit, page_offset = parse_list_bounds(limit, offset)
         rows = (
             await session.execute(
                 select(*_PUBLIC_COLUMNS)
@@ -295,7 +310,9 @@ def create_documents_router(
                     scope_visibility_clause(scope),
                     Document.status.in_([status.value for status in DocumentStatus]),
                 )
-                .order_by(Document.created_at.desc())
+                .order_by(Document.created_at.desc(), Document.id.desc())
+                .limit(page_limit)
+                .offset(page_offset)
             )
         ).all()
         return {"documents": [_public_document(row) for row in rows]}
@@ -309,7 +326,9 @@ def create_documents_router(
         """Delete a document: row + chunks + object, idempotent, neutral 404 (F1).
 
         The tenant predicate keeps cross-tenant targets a neutral 404 with
-        the same wording as the reads. Chunks go first (no DB cascade),
+        the same wording as the reads. Chunks go first (no DB cascade), the
+        stored chat citations of the document are purged next (S3: the JSONB
+        snapshot carries chunk content, so it is part of the deleted data),
         then the row commits; per-document grants never block the tenant admin
         (F3) — the composite FK ``ON DELETE CASCADE`` removes them with the
         row. The object delete is best-effort with the
@@ -335,7 +354,19 @@ def create_documents_router(
                 Chunk.document_id == document_id, Chunk.tenant_id == scope.tenant_id
             )
         )
+        # S3: same transaction as the deletion, so a rolled-back delete keeps
+        # the history intact and a committed one never leaves a citation
+        # pointing at a document that no longer exists.
+        await purge_document_citations(session, tenant_id=scope.tenant_id, document_id=document_id)
         await session.delete(row)
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_deleted,
+            target_type="document",
+            target_id=document_id,
+        )
         await session.commit()
         if not await _delete_object_with_retries(store, storage_key):
             logger.error(
@@ -376,6 +407,14 @@ def create_documents_router(
         visibility = validate_visibility(payload.visibility)
         document = await _owned_document(session, scope, document_id)
         document.visibility = visibility
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_visibility_updated,
+            target_type="document",
+            target_id=document_id,
+        )
         await session.commit()
         return _public_document(document)
 
@@ -429,6 +468,17 @@ def create_documents_router(
             grantee_id=payload.grantee_id,
         )
         session.add(grant)
+        # The id comes from the column default at INSERT time; flush first so the
+        # audit row records the grant it actually created.
+        await session.flush()
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_grant_created,
+            target_type="document_grant",
+            target_id=grant.id,
+        )
         await session.commit()
         await session.refresh(grant)
         return _public_grant(grant)
@@ -453,6 +503,14 @@ def create_documents_router(
         if grant is None:
             raise NotFoundError("Grant not found")
         await session.delete(grant)
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_grant_deleted,
+            target_type="document_grant",
+            target_id=grant.id,
+        )
         await session.commit()
         return Response(status_code=204)
 
