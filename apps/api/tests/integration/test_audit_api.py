@@ -24,7 +24,8 @@ from raguard_api.documents.router import create_documents_router
 from raguard_api.errors import register_error_handlers
 from raguard_api.identity.models import Membership, Role, Tenant, User
 from raguard_api.org.router import create_org_router
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 pytestmark = pytest.mark.integration
 
@@ -510,3 +511,129 @@ async def test_grant_rows_are_untouched_by_audit_wiring(migrated_db):
             .all()
         )
     assert [str(grant.id) for grant in grants] == [created.json()["id"]]
+
+
+async def test_append_only_is_enforced_by_the_database(migrated_db):
+    """S1: the database itself refuses UPDATE, DELETE and TRUNCATE.
+
+    Without the trigger the trail is append-only only because no code path
+    rewrites it; a direct statement would succeed. Every rejection must leave
+    the stored rows untouched, and an INSERT must keep working.
+    """
+    tenant_id = uuid.uuid4()
+    event_id = uuid.uuid4()
+    async with migrated_db.engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO tenants (id, name) VALUES (:id, 'append-only-probe')"),
+            {"id": tenant_id},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO audit_events (id, tenant_id, action, target_type) "
+                "VALUES (:id, :tenant_id, 'document.deleted', 'document')"
+            ),
+            {"id": event_id, "tenant_id": tenant_id},
+        )
+
+    for statement in (
+        "UPDATE audit_events SET action = 'user.created'",
+        "DELETE FROM audit_events",
+        "TRUNCATE audit_events",
+        # Matches no row, yet must still be refused: the trigger is
+        # statement-level, not per row.
+        "UPDATE audit_events SET action = 'user.created' WHERE action = 'membership.role_updated'",
+        "DELETE FROM audit_events WHERE action = 'membership.role_updated'",
+    ):
+        with pytest.raises(DBAPIError, match="audit_events is append-only"):
+            async with migrated_db.engine.begin() as conn:
+                await conn.execute(text(statement))
+
+    async with migrated_db.engine.connect() as conn:
+        rows = (
+            (
+                await conn.execute(
+                    text("SELECT id, action FROM audit_events"),
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [(row["id"], row["action"]) for row in rows] == [(event_id, "document.deleted")]
+
+    second_id = uuid.uuid4()
+    async with migrated_db.engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO audit_events (id, tenant_id, action, target_type) "
+                "VALUES (:id, :tenant_id, 'user.created', 'user')"
+            ),
+            {"id": second_id, "tenant_id": tenant_id},
+        )
+        count = (
+            await conn.execute(text("SELECT count(*) AS count FROM audit_events"))
+        ).scalar_one()
+    assert count == 2
+
+
+async def test_usage_events_are_append_only_in_the_database(migrated_db):
+    """S11: recorded usage rows cannot be rewritten or erased either.
+
+    ``usage_events`` carries the same append-only promise as the audit trail, so
+    the same guard covers it: any UPDATE, DELETE or TRUNCATE is refused by the
+    database, and an INSERT keeps working.
+    """
+    tenant_id = uuid.uuid4()
+    event_id = uuid.uuid4()
+    async with migrated_db.engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO tenants (id, name) VALUES (:id, 'usage-append-only-probe')"),
+            {"id": tenant_id},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO usage_events "
+                "(id, tenant_id, kind, model, prompt_tokens, completion_tokens) "
+                "VALUES (:id, :tenant_id, 'chat_completion', 'test-model', 7, 11)"
+            ),
+            {"id": event_id, "tenant_id": tenant_id},
+        )
+
+    for statement in (
+        "UPDATE usage_events SET prompt_tokens = 0",
+        "DELETE FROM usage_events",
+        "TRUNCATE usage_events",
+        # Matches no row, yet must still be refused: the trigger is
+        # statement-level, not per row.
+        "UPDATE usage_events SET prompt_tokens = 0 WHERE kind = 'embedding'",
+        "DELETE FROM usage_events WHERE kind = 'embedding'",
+    ):
+        with pytest.raises(DBAPIError, match="usage_events is append-only"):
+            async with migrated_db.engine.begin() as conn:
+                await conn.execute(text(statement))
+
+    async with migrated_db.engine.connect() as conn:
+        rows = (
+            (
+                await conn.execute(
+                    text("SELECT id, prompt_tokens, completion_tokens FROM usage_events"),
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [dict(row) for row in rows] == [
+        {"id": event_id, "prompt_tokens": 7, "completion_tokens": 11}
+    ]
+
+    async with migrated_db.engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO usage_events (id, tenant_id, kind, prompt_tokens, completion_tokens) "
+                "VALUES (:id, :tenant_id, 'chat_completion', 0, 0)"
+            ),
+            {"id": uuid.uuid4(), "tenant_id": tenant_id},
+        )
+        count = (
+            await conn.execute(text("SELECT count(*) AS count FROM usage_events"))
+        ).scalar_one()
+    assert count == 2
