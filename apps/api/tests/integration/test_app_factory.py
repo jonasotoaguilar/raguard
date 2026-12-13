@@ -7,7 +7,7 @@ routers. These smoke tests lock the factory behavior on the real PostgreSQL
 harness: unauthenticated requests get the standard 401 envelope, unknown
 paths return 404, settings are threaded into the auth router, and the mounted
 surface is exactly login plus the org operations plus document ingestion plus
-retrieval search plus chat plus conversations — no logout route, no new scope.
+retrieval search plus chat plus conversations — no new scope.
 """
 
 import pytest
@@ -22,6 +22,8 @@ JWT_SECRET = "test-secret-0123456789abcdef1234"
 
 EXPECTED_SURFACE = {
     ("POST", "/api/auth/login"),
+    ("POST", "/api/auth/refresh"),
+    ("POST", "/api/auth/logout"),
     ("GET", "/api/org/users"),
     ("GET", "/api/org/users/{user_id}"),
     ("GET", "/api/org/roles"),
@@ -113,7 +115,6 @@ async def test_mounted_surface_is_login_plus_org_plus_documents(migrated_db):
     app = _make_app(migrated_db)
     surface = _api_surface(app)
     assert surface == EXPECTED_SURFACE
-    assert not any(path.endswith("/logout") for _, path in surface)
 
 
 async def test_app_factory_wires_ollama_embedder_offline(migrated_db):
