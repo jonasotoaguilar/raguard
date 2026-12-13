@@ -68,6 +68,24 @@ clearing. `SESSION_COOKIE_SECURE` must be `true` once the deployment sits behind
 real TLS — the compose `app` profile defaults it to `false` only because local
 Caddy is plain HTTP.
 
+### Ending a session early
+
+Users end their own session with `POST /api/auth/logout`, which records the
+token's `jti` until that token would have expired anyway
+(`apps/api/src/raguard_api/auth/session_state.py`). Every authenticated request
+checks that list, so a logged-out token stops working immediately; there is
+still nothing to clear on the server side. `POST /api/auth/refresh` mints a
+fresh token for a still-valid one, which is what keeps a 15-minute TTL from
+bouncing users out mid-task.
+
+The revocation list and the per-account failed-login counter (5 failures in 15
+minutes → `429` with `Retry-After`) both live in Redis. **While Redis is down
+the checks degrade to an in-process bound**: a logout stays effective in the
+process that served it, but sibling workers do not see it, so a revoked token
+can still authenticate there. If you need revocation to be airtight during a
+Redis incident, rotate `JWT_SECRET` instead — that invalidates every session at
+once. The same applies to offboarding a user when Redis is unavailable.
+
 ## Rotate provider keys
 
 ```bash

@@ -34,13 +34,18 @@ process instead of silently applying a looser bound.
 
 1. **Provider console is authoritative** for billed tokens — raguard does not
    proxy billing.
-2. **Per-tenant chat accounting:** every chat completion call records prompt and
-   completion tokens per tenant, readable at
-   `GET /api/org/usage?days=<n>` (capability `org.settings.manage`; `days`
-   defaults to `30`) as
-   `{since, chat_completion: {requests, prompt_tokens, completion_tokens}}`. A
-   provider response without usage data records zeros rather than failing the
-   request.
+2. **Per-tenant chat accounting:** every completed chat completion writes one
+   append-only `usage_events` row (migration `0008`) on the request's own
+   transaction, and the caller's tenant totals are readable at
+   `GET /api/org/usage?days=<n>` — capability `org.settings.manage`; `days`
+   defaults to `30` and accepts `1..365`, anything outside that range is a `422`
+   — as
+   `{since, chat_completion: {requests, prompt_tokens, completion_tokens}}`,
+   where `since` is the cutoff the totals cover. Token counts come from the
+   provider response (OpenAI `usage`, Ollama `prompt_eval_count`/`eval_count`);
+   a provider response without usage data records zeros rather than failing the
+   request, so token totals stuck at `0` while `requests` grows means the
+   provider is not reporting usage.
 3. **Request volume and shape** from `GET /metrics`:
    `raguard_http_requests_total{method,path_template,status}` separates chat and
    search traffic from everything else; `raguard_http_rate_limited_total` shows
