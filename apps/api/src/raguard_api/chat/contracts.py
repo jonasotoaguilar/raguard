@@ -75,11 +75,42 @@ class CompletionPrompt:
     user_prompt: str
 
 
+@dataclass(frozen=True, slots=True)
+class CompletionUsage:
+    """Token counts a provider reported for one completion (S11).
+
+    Counts default to zero and ``model`` to ``None`` so a response without
+    usage metadata is still metered: it records zeros, never a failure.
+    """
+
+    model: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+class Completion(str):
+    """Assistant text that may carry the provider's reported token usage (S11).
+
+    The text stays the value itself (a ``str`` subclass) so citation
+    verification, the response payload, and every existing completer that
+    returns a plain ``str`` keep working unchanged; ``usage`` is the extra
+    information the metering writer records, and ``None`` means the provider
+    reported none.
+    """
+
+    usage: CompletionUsage | None
+
+    def __new__(cls, text: str, *, usage: CompletionUsage | None = None) -> "Completion":
+        instance = super().__new__(cls, text)
+        instance.usage = usage
+        return instance
+
+
 @runtime_checkable
 class ChatCompleter(Protocol):
     """Synchronous completion boundary; routers call it via ``asyncio.to_thread``."""
 
-    def complete(self, prompt: CompletionPrompt) -> str: ...
+    def complete(self, prompt: CompletionPrompt) -> Completion: ...
 
 
 class ConversationCreateRequest(BaseModel):
@@ -138,12 +169,16 @@ class ConversationDetailResponse(BaseModel):
 
 
 class FakeCompleter:
-    """Recorded-prompt fake for offline tests (PR 4 router harness)."""
+    """Recorded-prompt fake for offline tests (PR 4 router harness).
+
+    Returns a completion without usage data: exactly the path where metering
+    records zeros.
+    """
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.calls: list[CompletionPrompt] = []
 
-    def complete(self, prompt: CompletionPrompt) -> str:
+    def complete(self, prompt: CompletionPrompt) -> Completion:
         self.calls.append(prompt)
-        return self.text
+        return Completion(self.text)

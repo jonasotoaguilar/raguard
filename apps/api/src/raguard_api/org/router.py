@@ -10,16 +10,18 @@ apply on the caller's next request (no permission cache).
 Every privileged mutation here writes exactly one audit row through
 ``record_audit_event`` on the same session, before the mutation's commit: the
 mutation and its audit record share one transaction, so neither survives
-without the other. ``GET /api/org/audit`` is the readable side of that trail.
+without the other. ``GET /api/org/audit`` is the readable side of that trail,
+and ``GET /api/org/usage`` the readable side of the S11 metering writer.
 """
 
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -35,10 +37,14 @@ from raguard_api.errors import AuthorizationError, ConflictError, NotFoundError,
 from raguard_api.identity.models import Membership, Role, User
 from raguard_api.org.errors import UnprocessableEntityError
 from raguard_api.org.provisioning import canonical_email, parse_role_id, validate_password
+from raguard_api.usage import UsageEvent, UsageKind
 
 # Audit read bounds (S1): default 50, hard maximum 200, out of range is a 422.
 AUDIT_LIMIT_DEFAULT = 50
 AUDIT_LIMIT_MAX = 200
+# Usage window bounds (S11): default 30 days, hard maximum 365, out of range is a 422.
+USAGE_DAYS_DEFAULT = 30
+USAGE_DAYS_MAX = 365
 # Fixed, non-disclosing wording required by S2 for an already-registered address.
 EMAIL_ALREADY_REGISTERED = "email already registered"
 
@@ -206,6 +212,44 @@ def create_org_router(*, session_factory: async_sessionmaker[AsyncSession]) -> A
             .all()
         )
         return {"events": [_public_audit_event(row) for row in rows]}
+
+    @router.get("/usage")
+    async def get_usage(
+        scope: Annotated[AuthorizationScope, Depends(require_capability("org.settings.manage"))],
+        session: Annotated[AsyncSession, Depends(_session)],
+        days: int = USAGE_DAYS_DEFAULT,
+    ) -> dict:
+        """The caller's tenant token totals over the last ``days`` (S11).
+
+        The tenant predicate comes from the verified scope, so another tenant's
+        rows are never in the aggregate. ``created_at`` is compared against a
+        cutoff computed once here, and the response carries that cutoff as
+        ``since`` so the caller knows exactly which window the totals cover.
+        """
+        if not 1 <= days <= USAGE_DAYS_MAX:
+            raise UnprocessableEntityError(f"days must be between 1 and {USAGE_DAYS_MAX}")
+        since = datetime.now(UTC) - timedelta(days=days)
+        requests, prompt_tokens, completion_tokens = (
+            await session.execute(
+                select(
+                    func.count(UsageEvent.id),
+                    func.coalesce(func.sum(UsageEvent.prompt_tokens), 0),
+                    func.coalesce(func.sum(UsageEvent.completion_tokens), 0),
+                ).where(
+                    UsageEvent.tenant_id == scope.tenant_id,
+                    UsageEvent.kind == UsageKind.chat_completion.value,
+                    UsageEvent.created_at >= since,
+                )
+            )
+        ).one()
+        return {
+            "since": since.isoformat(),
+            "chat_completion": {
+                "requests": requests,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+        }
 
     @router.get("/roles")
     async def list_roles(

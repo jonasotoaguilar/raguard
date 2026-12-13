@@ -7,6 +7,7 @@ import raguard_api.audit.models  # noqa: F401  # register models in Base.metadat
 import raguard_api.chat.models  # noqa: F401  # register models in Base.metadata
 import raguard_api.documents.models  # noqa: F401  # register models in Base.metadata
 import raguard_api.identity.models  # noqa: F401  # register models in Base.metadata
+import raguard_api.usage.models  # noqa: F401  # register models in Base.metadata
 from alembic import context
 from raguard_api.db import Base
 from sqlalchemy import pool

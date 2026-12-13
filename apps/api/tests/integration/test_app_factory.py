@@ -32,6 +32,7 @@ EXPECTED_SURFACE = {
     ("PATCH", "/api/org/memberships/{membership_id}"),
     ("POST", "/api/org/users"),
     ("GET", "/api/org/audit"),
+    ("GET", "/api/org/usage"),
     ("POST", "/api/documents"),
     ("GET", "/api/documents"),
     ("GET", "/api/documents/{document_id}"),

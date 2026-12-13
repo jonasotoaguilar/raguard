@@ -20,7 +20,7 @@ from openai import (
     RateLimitError,
 )
 
-from raguard_api.chat.contracts import CompletionPrompt
+from raguard_api.chat.contracts import Completion, CompletionPrompt, CompletionUsage
 
 _BACKOFF_BASE_SECONDS = 0.25
 _BACKOFF_MAX_SECONDS = 2.0
@@ -90,7 +90,7 @@ class OpenAICompleter:
         self._client_factory = client_factory
         self._sleep = sleep_fn
 
-    def complete(self, prompt: CompletionPrompt) -> str:
+    def complete(self, prompt: CompletionPrompt) -> Completion:
         """Complete ``prompt`` with bounded output and bounded application retries."""
         client = self._client or self._client_factory(
             api_key=self._api_key, timeout_seconds=self._timeout_seconds
@@ -98,14 +98,23 @@ class OpenAICompleter:
         attempts = 0
         while True:
             try:
-                return client.responses.create(
+                response = client.responses.create(
                     model=self._model,
                     input=[
                         {"role": "system", "content": prompt.system_prompt},
                         {"role": "user", "content": prompt.user_prompt},
                     ],
                     max_output_tokens=self._max_output_tokens,
-                ).output_text
+                )
+                usage = getattr(response, "usage", None)
+                return Completion(
+                    response.output_text,
+                    usage=CompletionUsage(
+                        model=self._model,
+                        prompt_tokens=getattr(usage, "input_tokens", 0) or 0,
+                        completion_tokens=getattr(usage, "output_tokens", 0) or 0,
+                    ),
+                )
             except Exception as exc:
                 if not _retryable(exc) or attempts >= self._retries:
                     raise CompletionError(_GENERIC_FAILURE) from None
