@@ -8,6 +8,8 @@ import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { ApiError, adminAllowed } from '../api/client'
 import {
+  type CreateUserInput,
+  createUser,
   listMemberships,
   listRoles,
   listUsers,
@@ -81,6 +83,29 @@ function mutationErrorFeedback(error: unknown): MutationFeedback {
   }
 }
 
+/**
+ * Create-user feedback: a 409 keeps the API's fixed "email already registered"
+ * wording (safe and actionable), a 404 is re-worded so no tenant internals are
+ * echoed, and a 403 renders the shared forbidden state inside the form.
+ */
+function createUserErrorFeedback(error: unknown): MutationFeedback {
+  const apiError = asApiError(error)
+  if (apiError?.status === 403) return { kind: 'forbidden' }
+  if (apiError?.status === 409)
+    return { kind: 'error', message: apiError.message }
+  if (apiError?.status === 404)
+    return {
+      kind: 'error',
+      message:
+        'Could not create the user. The selected role may have been removed. Refresh to see the latest roles.',
+    }
+  return {
+    kind: 'error',
+    message:
+      apiError?.message ?? 'Could not create the user. Please try again.',
+  }
+}
+
 function sameCapabilities(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false
   const sortedA = [...a].sort()
@@ -88,8 +113,14 @@ function sameCapabilities(a: string[], b: string[]): boolean {
   return sortedA.every((value, index) => value === sortedB[index])
 }
 
-function MutationFeedbackView({ feedback }: { feedback: MutationFeedback }) {
-  if (feedback.kind === 'success') return <p role="status">Saved.</p>
+function MutationFeedbackView({
+  feedback,
+  successMessage = 'Saved.',
+}: {
+  feedback: MutationFeedback
+  successMessage?: string
+}) {
+  if (feedback.kind === 'success') return <p role="status">{successMessage}</p>
   if (feedback.kind === 'forbidden')
     return (
       <div role="alert">
@@ -289,6 +320,97 @@ function MembershipEditor({
   )
 }
 
+/**
+ * Admin user provisioning (S2): email, password, and a role of this tenant.
+ * The API stays authoritative — early submits are simply not made, and a 409,
+ * 404 or 403 renders inline instead of replacing the view, so the admin can
+ * correct the input. A success clears the secret field and refetches the users
+ * list, which is the only cache address for the users table.
+ */
+function CreateUserForm({ roles }: { roles: OrgRole[] }) {
+  const queryClient = useQueryClient()
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [roleId, setRoleId] = useState(roles[0]?.id ?? '')
+  const [feedback, setFeedback] = useState<MutationFeedback>({ kind: 'idle' })
+  const mutation = useMutation({
+    mutationFn: (input: CreateUserInput) => createUser(input),
+    onMutate: () => setFeedback({ kind: 'idle' }),
+    onError: (error) => setFeedback(createUserErrorFeedback(error)),
+    onSuccess: () => {
+      setFeedback({ kind: 'success' })
+      setEmail('')
+      setPassword('')
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: USERS_QUERY_KEY })
+    },
+  })
+
+  const complete = email.trim() !== '' && password !== '' && roleId !== ''
+
+  return (
+    <form
+      aria-label="Create user"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (!complete || mutation.isPending) return
+        mutation.mutate({ email, password, role_id: roleId })
+      }}
+    >
+      <fieldset>
+        <legend>Create user</legend>
+        <label>
+          New user email
+          <input
+            type="email"
+            autoComplete="off"
+            value={email}
+            disabled={mutation.isPending}
+            onChange={(event) => setEmail(event.target.value)}
+          />
+        </label>
+        <label>
+          New user password
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            disabled={mutation.isPending}
+            onChange={(event) => setPassword(event.target.value)}
+          />
+        </label>
+        <label>
+          New user role
+          <select
+            value={roleId}
+            disabled={mutation.isPending}
+            onChange={(event) => setRoleId(event.target.value)}
+          >
+            {roles.map((role) => (
+              <option key={role.id} value={role.id}>
+                {role.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      </fieldset>
+      <button
+        type="submit"
+        disabled={!complete || mutation.isPending}
+        aria-busy={mutation.isPending || undefined}
+      >
+        {mutation.isPending ? 'Creating user…' : 'Create user'}
+      </button>
+      {mutation.isPending ? <p role="status">Creating user…</p> : null}
+      <MutationFeedbackView
+        feedback={feedback}
+        successMessage="User created."
+      />
+    </form>
+  )
+}
+
 function AdminFrame({ children }: { children: ReactNode }) {
   return (
     <section
@@ -357,6 +479,7 @@ export function AdminPage() {
     <AdminFrame>
       <section aria-labelledby="admin-users-title">
         <h2 id="admin-users-title">Users</h2>
+        <CreateUserForm roles={roleList} />
         {userList.length === 0 ? (
           <EmptyState title="No users yet" body="No tenant users to show." />
         ) : (

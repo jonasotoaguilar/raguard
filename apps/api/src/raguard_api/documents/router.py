@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from raguard_api.audit import AuditAction, record_audit_event
 from raguard_api.authorization.capabilities import CORPUS_VIEW, DOCUMENTS_MANAGE
 from raguard_api.authorization.resolver import (
     AuthorizationResolver,
@@ -336,6 +337,14 @@ def create_documents_router(
             )
         )
         await session.delete(row)
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_deleted,
+            target_type="document",
+            target_id=document_id,
+        )
         await session.commit()
         if not await _delete_object_with_retries(store, storage_key):
             logger.error(
@@ -376,6 +385,14 @@ def create_documents_router(
         visibility = validate_visibility(payload.visibility)
         document = await _owned_document(session, scope, document_id)
         document.visibility = visibility
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_visibility_updated,
+            target_type="document",
+            target_id=document_id,
+        )
         await session.commit()
         return _public_document(document)
 
@@ -429,6 +446,17 @@ def create_documents_router(
             grantee_id=payload.grantee_id,
         )
         session.add(grant)
+        # The id comes from the column default at INSERT time; flush first so the
+        # audit row records the grant it actually created.
+        await session.flush()
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_grant_created,
+            target_type="document_grant",
+            target_id=grant.id,
+        )
         await session.commit()
         await session.refresh(grant)
         return _public_grant(grant)
@@ -453,6 +481,14 @@ def create_documents_router(
         if grant is None:
             raise NotFoundError("Grant not found")
         await session.delete(grant)
+        await record_audit_event(
+            session,
+            tenant_id=scope.tenant_id,
+            actor_user_id=scope.user_id,
+            action=AuditAction.document_grant_deleted,
+            target_type="document_grant",
+            target_id=grant.id,
+        )
         await session.commit()
         return Response(status_code=204)
 

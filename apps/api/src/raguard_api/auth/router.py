@@ -4,7 +4,9 @@ Canonical email lookup, password verification with vetted Argon2id, an
 unambiguous membership (exactly one tenant) selected server-side, and a thin
 JWT delivered only as an HttpOnly cookie. Wrong email and wrong password are
 indistinguishable; foreign Origins are rejected; no credentials or hashes are
-ever logged or returned.
+ever logged or returned. A successful login writes one ``auth_login_succeeded``
+audit row (S1) in the same transaction as the optional password rehash: the
+row records the actor and tenant only, never the credential.
 """
 
 import uuid
@@ -16,6 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from raguard_api.audit import AuditAction, record_audit_event
 from raguard_api.auth.jwt import create_access_token
 from raguard_api.auth.passwords import hash_password, needs_rehash, verify_password
 from raguard_api.config import Settings
@@ -23,6 +26,8 @@ from raguard_api.errors import AuthenticationError, AuthorizationError
 from raguard_api.identity.models import Membership, User
 
 GENERIC_AUTH_MESSAGE = "Invalid email or password"
+# Login has no target object; the audited action is the session it opens.
+LOGIN_AUDIT_TARGET_TYPE = "session"
 
 
 class LoginRequest(BaseModel):
@@ -56,7 +61,14 @@ def create_auth_router(
             raise AuthenticationError(GENERIC_AUTH_MESSAGE)
         if needs_rehash(user.password_hash):
             user.password_hash = hash_password(payload.password)
-            await session.commit()
+        await record_audit_event(
+            session,
+            tenant_id=tenant_id,
+            actor_user_id=user.id,
+            action=AuditAction.auth_login_succeeded,
+            target_type=LOGIN_AUDIT_TARGET_TYPE,
+        )
+        await session.commit()
         token = create_access_token(user_id=user.id, tenant_id=tenant_id, settings=settings)
         response.set_cookie(
             settings.session_cookie_name,
