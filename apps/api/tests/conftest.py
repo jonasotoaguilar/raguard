@@ -3,6 +3,11 @@
 Every test that needs a real database gets a fresh, function-scoped database
 created by this fixture, migrated to head via Alembic, and dropped afterwards —
 isolation is per test, never shared.
+
+The Redis-backed session state (S7 revocation list and per-account login
+lockout) and the rate-limit buckets (F4) are deliberately out of the database's
+reach: they live for minutes to hours by design, so they are cleared around
+each integration test instead.
 """
 
 import asyncio
@@ -15,11 +20,25 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from raguard_api.auth.session_state import LOCKOUT_KEY_PREFIX, REVOCATION_KEY_PREFIX
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 API_DIR = Path(__file__).resolve().parents[1]
+
+# Same precedence as the production session-state builders
+# (``raguard_api.auth.session_state._redis_client``): an explicit rate-limit
+# Redis wins, otherwise the job-queue Redis holds both stores. Read from the
+# environment rather than a ``Settings`` instance so the fixture works without
+# the rest of the application configuration (a required JWT secret).
+SESSION_STATE_REDIS_URL = (
+    os.environ.get("RATE_LIMIT_REDIS_URL")
+    or os.environ.get("JOB_QUEUE_REDIS_URL")
+    or "redis://127.0.0.1:6379/0"
+)
+# Key prefix of the F4 sliding-window buckets (``raguard_api.ratelimit._key``).
+RATELIMIT_KEY_PREFIX = "ratelimit:"
 
 
 def _test_admin_url() -> str:
@@ -88,3 +107,53 @@ async def migrated_db() -> AsyncIterator[MigratedDatabase]:
                 await conn.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))
         finally:
             await admin_engine.dispose()
+
+
+async def _clear_shared_redis_state() -> None:
+    """Drop the shared request state; do nothing when Redis is down.
+
+    Covers the S7 stores (``auth:revoked:*``, ``auth:login_failures:*``) and the
+    F4 per-IP/per-user sliding-window buckets (``ratelimit:*``, see
+    ``raguard_api.ratelimit._key``). All three are keyed only by the account, the
+    token id or the subject and the bucket time, so state written by one test is
+    still there for the next one that uses the same account or the same client
+    address, and a later test with a smaller budget then sees ``429`` instead of
+    its own expected status.
+
+    Redis is optional for this suite (every store degrades to an in-process
+    bound), so an unreachable backend or a missing client library is silently
+    ignored rather than failing or skipping the test.
+    """
+    try:
+        import redis.asyncio as redis_async
+    except ImportError:
+        return
+    client = redis_async.from_url(SESSION_STATE_REDIS_URL)
+    try:
+        await client.ping()
+        for prefix in (REVOCATION_KEY_PREFIX, LOCKOUT_KEY_PREFIX, RATELIMIT_KEY_PREFIX):
+            keys = [key async for key in client.scan_iter(match=f"{prefix}*", count=500)]
+            if keys:
+                await client.delete(*keys)
+    except Exception:
+        return
+    finally:
+        await client.aclose()
+
+
+@pytest.fixture(autouse=True)
+async def isolated_redis_state(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Start and end each integration test with no leftover Redis state.
+
+    The lockout counter and the revocation list outlive a test by design (15
+    minutes and the token lifetime), and a rate-limit bucket lasts its whole
+    window, so without this a later test inherits an earlier test's failures and
+    spent budget. Only integration tests touch external services, so unit tests
+    pay nothing here.
+    """
+    if request.node.get_closest_marker("integration") is None:
+        yield
+        return
+    await _clear_shared_redis_state()
+    yield
+    await _clear_shared_redis_state()
