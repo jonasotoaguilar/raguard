@@ -67,7 +67,7 @@ def _write_dataset(root: Path) -> Path:
 def _pass_evaluator(dataset: Any, *, k: int) -> dict[str, Any]:
     assert k > 0
     return {
-        "aggregates": {"precision_at_10": 0.82},
+        "aggregates": {"precision_at_k": 0.82},
         "cases": [{"id": "b"}, {"id": "a"}],
         "failure_reasons": [],
         "verdict": "pass",
@@ -132,7 +132,7 @@ def test_invariant_failure_exit_two(ready: Path) -> None:
 def test_precision_gate_opt_in(ready: Path) -> None:
     def evaluator(dataset: Any, *, k: int) -> dict[str, Any]:
         return {
-            "aggregates": {"precision_at_10": 0.5},
+            "aggregates": {"precision_at_k": 0.5},
             "cases": [],
             "failure_reasons": [],
             "verdict": "pass",
@@ -147,6 +147,27 @@ def test_precision_gate_opt_in(ready: Path) -> None:
 
 def test_precision_gate_satisfied(ready: Path) -> None:
     assert main(_args(ready, "--fail-under-precision", "0.70"), evaluator=_pass_evaluator) == 0
+
+
+def test_precision_gate_reads_the_runner_aggregate_key(ready: Path) -> None:
+    """Regression: the gate must read `precision_at_k`, the key the real runner emits.
+
+    The gate used to look up `precision_at_10`, which no evaluator produces, so every
+    run was classified as below threshold and the gate could never be enabled in CI.
+    """
+
+    def evaluator(dataset: Any, *, k: int) -> dict[str, Any]:
+        return {
+            "aggregates": {"precision_at_k": 1.0, "hit_rate_at_k": 1.0},
+            "cases": [],
+            "failure_reasons": [],
+            "verdict": "pass",
+        }
+
+    assert main(_args(ready, "--fail-under-precision", "0.70"), evaluator=evaluator) == 0
+    report = json.loads((ready / "reports" / "latest.json").read_text())
+    assert report["verdict"] == "pass"
+    assert report["failure_reasons"] == []
 
 
 def test_dataset_invalid_exit_three_no_report(tmp_path: Path) -> None:
@@ -228,7 +249,7 @@ def test_default_evaluator_delegates_to_phase6_runner(
         called["dataset_dir"] = str(dataset_dir)
         called["k"] = k
         return {
-            "aggregates": {"precision_at_10": 0.9},
+            "aggregates": {"precision_at_k": 0.9},
             "cases": [],
             "failure_reasons": [],
             "verdict": "pass",
@@ -237,7 +258,7 @@ def test_default_evaluator_delegates_to_phase6_runner(
     monkeypatch.setattr(runner_module, "evaluate", fake_evaluate)
     result = cli_module._default_evaluate(str(ready / "ds"), k=10)
     assert called == {"dataset_dir": str(ready / "ds"), "k": 10}
-    assert result["aggregates"] == {"precision_at_10": 0.9}
+    assert result["aggregates"] == {"precision_at_k": 0.9}
 
 
 def test_main_uses_runner_by_default(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,7 +268,7 @@ def test_main_uses_runner_by_default(ready: Path, monkeypatch: pytest.MonkeyPatc
         assert str(dataset_dir) == str(ready / "ds")
         assert k == 10
         return {
-            "aggregates": {"precision_at_10": 0.9},
+            "aggregates": {"precision_at_k": 0.9},
             "cases": [],
             "failure_reasons": [],
             "verdict": "pass",
@@ -256,4 +277,4 @@ def test_main_uses_runner_by_default(ready: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(runner_module, "evaluate", fake_evaluate)
     assert main(_args(ready)) == 0
     report = json.loads((ready / "reports" / "latest.json").read_text())
-    assert report["aggregates"] == {"precision_at_10": 0.9}
+    assert report["aggregates"] == {"precision_at_k": 0.9}

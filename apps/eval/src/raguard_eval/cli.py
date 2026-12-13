@@ -80,7 +80,7 @@ def _as_number_or_none(value: Any, name: str) -> float | None:
 def _apply_precision_gate(result: dict[str, Any], gate: float | None) -> dict[str, Any]:
     if gate is None:
         return result
-    precision = result.get("aggregates", {}).get("precision_at_10")
+    precision = result.get("aggregates", {}).get("precision_at_k")
     if isinstance(precision, bool) or not isinstance(precision, (int, float)):
         below = True
     else:
